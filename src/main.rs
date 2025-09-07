@@ -1,6 +1,6 @@
-use std::{collections::HashMap, hash::Hash};
+use std::{collections::HashMap};
 
-use pcd_vulkano::operate_pcd::{load_pcd_xyz, load_pcd_xyz_rgb, save_pcd_xyz, PointXYZ};
+use pcd_vulkano::{extract_cluster::extract_cluster, operate_pcd::{load_pcd_xyz, load_pcd_xyz_rgb, save_pcd_xyz, PointXYZ}};
 
 #[derive(Debug)]
 struct HeightStats {
@@ -143,6 +143,8 @@ fn main() {
         }
     };
     println!("Loaded {} points from {}", pcd.len(), pcd_path);
+
+    extract_cluster(pcd.clone());
 
     let start = std::time::Instant::now();
 

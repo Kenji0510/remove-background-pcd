@@ -1,7 +1,9 @@
 use pcd_rs::{PcdDeserialize, PcdSerialize, Reader, WriterInit};
+use vulkano::buffer::BufferContents;
 
 
-#[derive(Clone, Debug, PcdDeserialize, PcdSerialize)]
+#[derive(Clone, Debug, PcdDeserialize, PcdSerialize, BufferContents)]
+#[repr(C)]
 pub struct PointXYZ {
     pub x: f32,
     pub y: f32,
