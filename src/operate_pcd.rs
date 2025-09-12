@@ -1,6 +1,8 @@
 use pcd_rs::{PcdDeserialize, PcdSerialize, Reader, WriterInit};
 use vulkano::buffer::BufferContents;
 
+use crate::data_type::PointXYZPadded;
+
 
 #[derive(Clone, Debug, PcdDeserialize, PcdSerialize, BufferContents)]
 #[repr(C)]
@@ -79,4 +81,19 @@ pub fn save_pcd_xyz(
     writer.finish()?;
 
     Ok(())
+}
+
+pub fn convert_pcd_for_vulkano(
+    points: &[PointXYZ],
+) -> Vec<PointXYZPadded> {
+    let mut extracted_points = Vec::with_capacity(points.len());
+    for p in points {
+        extracted_points.push(PointXYZPadded {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            padding: 0.0, // Padding for 16-byte alignment
+        })
+    }
+    extracted_points
 }

@@ -1,0 +1,68 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct PointXYZ {
+    float x;
+    float y;
+    float z;
+};
+
+layout(set = 0, binding = 0) readonly buffer InputPoints {
+    vec4 points[]; // Using vec4 for alignment
+} input_pts;
+
+layout(set = 0, binding = 1) uniform Parameters {
+    vec2 min_xy;
+    float inv_grid;
+} params;
+
+layout(set = 0, binding = 2) writeonly buffer OutputPoints {
+    vec4 points_with_grid[]; // Using vec4 for alignment
+} output_pts;
+
+
+
+uint part1by1(uint n) {
+    uint x = n & 0xFFFF;
+    x = (x | (x << 8)) & 0x00FF00FF;
+    x = (x | (x << 4)) & 0x0F0F0F0F;
+    x = (x | (x << 2)) & 0x33333333;
+    x = (x | (x << 1)) & 0x55555555;
+    return x;
+}
+
+uint morton2D(uint ix, uint iy) {
+    return part1by1(ix) | (part1by1(iy) << 1u);
+}
+
+uint morton2D_signed(int ix, int iy) {
+    // オフセットを追加して負の値を非負に変換
+    const uint OFFSET = 1000u;
+    uint ux = uint(ix + int(OFFSET));
+    uint uy = uint(iy + int(OFFSET));
+    return morton2D(ux, uy);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= input_pts.points.length()) {
+        return;
+    }
+
+    vec3 p = input_pts.points[idx].xyz;
+    // 正規化された座標を計算
+    vec2 normalized_pos = p.xy - params.min_xy;
+    
+    // グリッド座標を計算（floor重要！）
+    // vec2 grid_pos = normalized_pos * params.inv_grid;
+    // uint grid_x = uint(floor(grid_pos.x));
+    // uint grid_y = uint(floor(grid_pos.y));
+    int grid_x = int(floor(normalized_pos.x * params.inv_grid));
+    int grid_y = int(floor(normalized_pos.y * params.inv_grid));
+    
+    // Morton codeを生成
+    uint grid_id = morton2D_signed(grid_x, grid_y);
+
+    output_pts.points_with_grid[idx] = vec4(p, uintBitsToFloat(grid_id));
+}

@@ -1,8 +1,8 @@
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, hash::Hash, sync::Arc, time::Instant};
 
 use vulkano::{buffer::{Buffer, BufferContents, BufferCreateInfo, BufferUsage}, command_buffer::{allocator::StandardCommandBufferAllocator, AutoCommandBufferBuilder, CommandBufferUsage, CopyBufferInfo}, descriptor_set::{allocator::StandardDescriptorSetAllocator, DescriptorSet, WriteDescriptorSet}, device::{physical::PhysicalDevice, Device, DeviceCreateInfo, DeviceExtensions, QueueCreateInfo, QueueFlags}, instance::{Instance, InstanceCreateFlags, InstanceCreateInfo, InstanceExtensions}, memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator}, pipeline::{compute::ComputePipelineCreateInfo, layout::PipelineDescriptorSetLayoutCreateInfo, ComputePipeline, Pipeline, PipelineBindPoint, PipelineLayout, PipelineShaderStageCreateInfo}, sync::{self, GpuFuture}, Version, VulkanLibrary};
 
-use crate::operate_pcd::PointXYZ;
+use crate::{data_type::{HeightStats, PointXYZPadded}, operate_pcd::PointXYZ};
 
 #[derive(Clone, Debug, BufferContents)]
 #[repr(C)]
@@ -10,15 +10,26 @@ pub struct PointXYZGrid {
     pub x: f32,
     pub y: f32,
     pub z: f32,
-    pub grid_id: f32,
+    pub padding: f32,
 }
 
 #[derive(Clone, Debug, BufferContents)]
 #[repr(C)]
+pub struct PointXYZGridXY {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub grid_x: i32,
+    pub grid_y: i32,
+    pub padding: [f32; 3], // 16 bytes alignment * 2 = 32 bytes
+}
+
+#[derive(Clone, Copy, Debug, BufferContents)]
+#[repr(C)]
 struct Uniform {
     min_xy: [f32; 2],
     inv_grid: f32,
-    padding: f32,
+    max_grid_x: f32,
 }
 
 fn display_info(device: &PhysicalDevice) {
@@ -64,7 +75,7 @@ fn display_info(device: &PhysicalDevice) {
     println!("-----------------------------");
 }
 
-fn calc_min_xy(points: &[PointXYZ]) -> (f32, f32) {
+fn calc_min_xy(points: &[PointXYZPadded]) -> (f32, f32) {
     let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
 
     for p in points {
@@ -75,7 +86,7 @@ fn calc_min_xy(points: &[PointXYZ]) -> (f32, f32) {
     (min_x, min_y)
 }
 
-pub fn extract_cluster(pcd: Vec<PointXYZ>) {
+pub fn extract_cluster(pcd: Vec<PointXYZPadded>) -> Result<HashMap<(i32, i32), HeightStats>, Box<dyn std::error::Error>> {
     let library = VulkanLibrary::new().unwrap();
     let required_extensions = InstanceExtensions::empty();
     let instance = Instance::new(
@@ -137,8 +148,8 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
 
     let mut uniform = Uniform {
         min_xy: [0.0, 0.0],
-        inv_grid: 0.5,
-        padding: 0.0,
+        inv_grid: 1.0 / 0.5,  // 1.0 / grid_size
+        max_grid_x: 500.0,
     };
 
     let min_xy = calc_min_xy(&pcd);
@@ -160,7 +171,7 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
     )
     .expect("Failed to create staging buffer!");
 
-    let input_points_buffer = Buffer::new_slice::<PointXYZ>(
+    let input_points_buffer = Buffer::new_slice::<PointXYZPadded>(
         memory_allocator.clone(),
         BufferCreateInfo {
             usage: BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
@@ -188,7 +199,7 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
     )
     .expect("Failed to create uniform buffer!");
 
-    let output_points_buffer = Buffer::new_slice::<PointXYZGrid>(
+    let pointxyz_grid_buffer = Buffer::new_slice::<PointXYZGridXY>(
         memory_allocator.clone(),
         BufferCreateInfo {
             usage: BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_SRC,
@@ -202,7 +213,106 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
     )
     .expect("Failed to create output buffer!");
 
-    let staging_output_buffer = Buffer::new_slice::<PointXYZGrid>(
+    let staging_pointxyz_grid_buffer = Buffer::new_slice::<PointXYZGridXY>(
+        memory_allocator.clone(),
+        BufferCreateInfo {
+            usage: BufferUsage::TRANSFER_DST,
+            ..Default::default()
+        },
+        AllocationCreateInfo {
+            memory_type_filter: MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_RANDOM_ACCESS,
+            ..Default::default()
+        },
+        points_num as u64,
+    )
+    .expect("Failed to create staging output buffer!");
+
+    let grid_num = 10000; // 100 x 100
+
+    let count_buffer = Buffer::new_slice::<u32>(
+        memory_allocator.clone(),
+        BufferCreateInfo {
+            usage: BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST, 
+            ..Default::default()
+        },
+        AllocationCreateInfo {
+            memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+            ..Default::default()
+        },
+        grid_num,
+    )
+    .expect("Failed to create count buffer!");
+
+    let min_buffer = Buffer::new_slice::<u32>(
+        memory_allocator.clone(),
+        BufferCreateInfo {
+            usage: BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
+            ..Default::default()
+        },
+        AllocationCreateInfo {
+            memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+            ..Default::default()
+        },
+        grid_num,
+    )
+    .expect("Failed to create min buffer!");
+
+    let max_buffer = Buffer::new_slice::<u32>(
+        memory_allocator.clone(),
+        BufferCreateInfo {
+            usage: BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
+            ..Default::default()
+        },
+        AllocationCreateInfo {
+            memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+            ..Default::default()
+        },
+        grid_num,
+    )
+    .expect("Failed to create max buffer!");
+
+    let index_count_buffer = Buffer::new_sized::<u32>(
+        memory_allocator.clone(),
+        BufferCreateInfo {
+            usage: BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_SRC,
+            ..Default::default()
+        },
+        AllocationCreateInfo {
+            memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+            ..Default::default()
+        },
+    )
+    .expect("Failed to create index count buffer!");
+
+    let staging_index_count_buffer = Buffer::new_sized::<u32>(
+        memory_allocator.clone(),
+        BufferCreateInfo {
+            usage: BufferUsage::TRANSFER_DST,
+            ..Default::default()
+        },
+        AllocationCreateInfo {
+            memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                | MemoryTypeFilter::HOST_RANDOM_ACCESS,
+            ..Default::default()
+        },
+    )
+    .expect("Failed to create staging index count buffer!");
+
+    let pointxyz_buffer = Buffer::new_slice::<PointXYZ>(
+        memory_allocator.clone(),
+        BufferCreateInfo {
+            usage: BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_SRC,
+            ..Default::default()
+        },
+        AllocationCreateInfo {
+            memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+            ..Default::default()
+        },
+        points_num as u64,
+    )
+    .expect("Failed to create output buffer!");
+
+    let staging_pointxyz_buffer = Buffer::new_slice::<PointXYZ>(
         memory_allocator.clone(),
         BufferCreateInfo {
             usage: BufferUsage::TRANSFER_DST,
@@ -223,13 +333,23 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
         }
     }
 
+    mod cs_02 {
+        vulkano_shaders::shader! {
+            ty: "compute",
+            path: "src/shaders/calc_statistics.comp",
+        }
+    }
+
     let shader_01 = cs_01::load(device.clone()).expect("Failed to create shader module");
+    let shader_02 = cs_02::load(device.clone()).expect("Failed to create shader module");
 
     let cs_01 = shader_01.entry_point("main").unwrap();
+    let cs_02 = shader_02.entry_point("main").unwrap();
     let stage_01 = PipelineShaderStageCreateInfo::new(cs_01);
+    let stage_02 = PipelineShaderStageCreateInfo::new(cs_02);
     let layout = PipelineLayout::new(
         device.clone(),
-        PipelineDescriptorSetLayoutCreateInfo::from_stages([&stage_01])
+        PipelineDescriptorSetLayoutCreateInfo::from_stages([&stage_01, &stage_02])
         .into_pipeline_layout_create_info(device.clone())
         .unwrap(),
     )
@@ -242,7 +362,14 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
     )
     .expect("Failed to create compute pipeline");
 
-    let descriptor_set_allocator = StandardDescriptorSetAllocator::new(device.clone(), Default::default());
+    let compute_pipeline_02 = ComputePipeline::new(
+        device.clone(),
+        None,
+        ComputePipelineCreateInfo::stage_layout(stage_02, layout.clone())
+    )
+    .expect("Failed to create compute pipeline");
+
+    let descriptor_set_allocator = Arc::new(StandardDescriptorSetAllocator::new(device.clone(), Default::default()));
     let pipeline_layout_01 = compute_pipeline_01.layout();
     let descriptor_set_layout_01 = pipeline_layout_01.set_layouts();
     let descriptor_set_layout_index = 0;
@@ -251,12 +378,30 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
         .unwrap();
 
     let descriptor_set_01 = DescriptorSet::new(
-        Arc::new(descriptor_set_allocator),
+        descriptor_set_allocator.clone(),
         descriptor_set_layouts.clone(),
         [
             WriteDescriptorSet::buffer(0, input_points_buffer.clone()),
             WriteDescriptorSet::buffer(1, uniform_buffer.clone()),
-            WriteDescriptorSet::buffer(2, output_points_buffer.clone()),
+            WriteDescriptorSet::buffer(2, pointxyz_grid_buffer.clone()),
+            WriteDescriptorSet::buffer(3, min_buffer.clone()),
+            WriteDescriptorSet::buffer(4, max_buffer.clone()),
+        ],
+        [],
+    )
+    .unwrap();
+
+    let descriptor_set_02 = DescriptorSet::new(
+        descriptor_set_allocator.clone(),
+        descriptor_set_layouts.clone(),
+        [
+            WriteDescriptorSet::buffer(0, input_points_buffer.clone()),
+            WriteDescriptorSet::buffer(1, uniform_buffer.clone()),
+            WriteDescriptorSet::buffer(2, pointxyz_grid_buffer.clone()),
+            WriteDescriptorSet::buffer(3, min_buffer.clone()),
+            WriteDescriptorSet::buffer(4, max_buffer.clone()),
+            WriteDescriptorSet::buffer(5, index_count_buffer.clone()),
+            WriteDescriptorSet::buffer(6, pointxyz_buffer.clone()),
         ],
         [],
     )
@@ -275,8 +420,11 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
     .unwrap();
 
     const LOCAL_SIZE: u32 = 256;
-    let group_count_x = (points_num as u32 + LOCAL_SIZE - 1) / LOCAL_SIZE;
-    let work_group_counts = [group_count_x, 1, 1];
+    let group_count_x_01 = (points_num as u32 + LOCAL_SIZE - 1) / LOCAL_SIZE;
+    let work_group_counts_01 = [group_count_x_01, 1, 1];
+
+    let group_count_x_02 = (grid_num as u32 + LOCAL_SIZE - 1) / LOCAL_SIZE;
+    let work_group_counts_02 = [group_count_x_02, 1, 1];
 
     unsafe {
         command_buffer_builder
@@ -284,6 +432,12 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
                 staging_buffer.clone(),
                 input_points_buffer.clone(),
             ))
+            .unwrap()
+            // .fill_buffer(count_buffer.clone(), 0u32)
+            // .unwrap()
+            .fill_buffer(min_buffer.clone(), u32::MAX)
+            .unwrap()
+            .fill_buffer(max_buffer.clone(), 0u32)
             .unwrap()
             .bind_pipeline_compute(compute_pipeline_01.clone())
             .unwrap()
@@ -294,11 +448,30 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
                 descriptor_set_01.clone(),
             )
             .unwrap()
-            .dispatch(work_group_counts)
+            .dispatch(work_group_counts_01)
+            .unwrap()
+            .bind_descriptor_sets(
+                PipelineBindPoint::Compute, 
+                compute_pipeline_02.layout().clone(), 
+                descriptor_set_layout_index as u32,
+                descriptor_set_02.clone(),
+            )
+            .unwrap()
+            .dispatch(work_group_counts_02)
             .unwrap()
             .copy_buffer(CopyBufferInfo::buffers(
-                output_points_buffer.clone(),
-                staging_output_buffer.clone(),
+                index_count_buffer.clone(),
+                staging_index_count_buffer.clone(),
+            ))
+            .unwrap()
+            .copy_buffer(CopyBufferInfo::buffers(
+                pointxyz_buffer.clone(),
+                staging_pointxyz_buffer.clone(),
+            ))
+            .unwrap()
+            .copy_buffer(CopyBufferInfo::buffers(
+                pointxyz_grid_buffer.clone(),
+                staging_pointxyz_grid_buffer.clone(),
             ))
             .unwrap();
     }
@@ -315,16 +488,73 @@ pub fn extract_cluster(pcd: Vec<PointXYZ>) {
     future.wait(None).unwrap();
     let compute_end_time = compute_start_time.elapsed();
 
-    let output_buffer = staging_output_buffer.read().unwrap();
-    let output_data = output_buffer[..points_num].to_vec();
+    let temp_output_buffer = staging_pointxyz_grid_buffer.read().unwrap();
+    let temp_output_data = temp_output_buffer[..points_num].to_vec();
 
-    println!("First 10 points with grid ID:");
-    for (i, p) in output_data.iter().enumerate().take(10) {
-        println!("Point {}: x = {}, y = {}, z = {}, grid_id = {}", i, p.x, p.y, p.z, p.grid_id);
+    let index_count_buffer = staging_index_count_buffer.read().unwrap();
+    println!("Index count: {}", *index_count_buffer);
+
+    let extracted_points = staging_pointxyz_buffer.read().unwrap();
+    let extratcted_points_vec = extracted_points[..10 as usize].to_vec();
+    println!("Extracted points (first 10):");
+    for (i, p) in extratcted_points_vec.iter().enumerate() {
+        println!("Point {}: x = {}, y = {}, z = {}", i, p.x, p.y, p.z);
     }
 
     println!("=== Run Result ===");
     println!("GPU computation time: {:?}", compute_end_time);
     println!("------------------\n");
 
+    println!("First 10 points with grid ID:");
+    for (i, p) in temp_output_data.iter().enumerate().take(10) {
+        println!("Point {}: x = {}, y = {}, z = {}, grid_x = {}, grid_y = {}", i, p.x, p.y, p.z, p.grid_x, p.grid_y);
+    }
+
+    let height_map: HashMap<(i32, i32), HeightStats> = voxel2d_grid_id(&temp_output_data, uniform.max_grid_x as i32);
+    println!("Height map size: {}", height_map.len());
+    // for ((gx, gy), stats) in &height_map {
+    //     println!("Grid({}, {}): Height: {} ~ {}, Mean: {}, Points: {}",
+    //         gx, gy, stats.min_z, stats.max_z, stats.mean_z, stats.points.len());
+    // }
+    // println!();
+
+    Ok(height_map)
+
+}
+
+fn voxel2d_grid_id(points: &[PointXYZGridXY], max_grid_x: i32) -> HashMap<(i32, i32), HeightStats> {
+    let mut grid_map: HashMap<(i32, i32), Vec<PointXYZ>> = HashMap::new();
+
+    for p in points {
+        // let packed_id = p.grid_id as i32;  // floatからintへ
+        // let grid_x = packed_id % max_grid_x;
+        // let grid_y = packed_id / max_grid_x;
+
+        if grid_map.len() < 15 {
+            println!("Debug: grid_x = {}, grid_y = {}", 
+                p.grid_x, p.grid_y);
+        }
+
+        grid_map
+            .entry((p.grid_x, p.grid_y))
+            .or_insert_with(Vec::new)
+            .push(PointXYZ {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+            });
+    }
+
+    // 統計計算（同じ）
+    grid_map.into_iter().map(|(key, mut points)| {
+        points.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap());
+        let stats = HeightStats {
+            max_z: points.last().unwrap().z,
+            min_z: points.first().unwrap().z,
+            mean_z: points.iter().map(|p| p.z).sum::<f32>() / points.len() as f32,
+            points,
+        };
+        (key, stats)
+    })
+    .collect()
 }

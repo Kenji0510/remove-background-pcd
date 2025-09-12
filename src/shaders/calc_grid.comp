@@ -8,32 +8,73 @@ struct PointXYZ {
     float z;
 };
 
+struct PointXYZPadded {
+    float x;
+    float y;
+    float z;
+    float padding;
+};
+
+struct PointXYZGridXY {
+    float x;
+    float y;
+    float z;
+    uint grid_x;
+    uint grid_y;
+    float pad0; // 16 bytes alignment * 2 = 32 bytes
+    float pad1;
+    float pad2;
+};
+
 layout(set = 0, binding = 0) readonly buffer InputPoints {
-    vec4 points[]; // Using vec4 for alignment
+    PointXYZPadded points[]; // Using vec4 for alignment
 } input_pts;
 
 layout(set = 0, binding = 1) uniform Parameters {
     vec2 min_xy;
     float inv_grid;
+    float max_grid_x;
 } params;
 
-layout(set = 0, binding = 2) writeonly buffer OutputPoints {
-    vec4 points_with_grid[]; // Using vec4 for alignment
+layout(set = 0, binding = 2) buffer OutputPoints {
+    PointXYZGridXY points_with_grid[]; 
 } output_pts;
 
+// layout(set = 0, binding = 3) buffer Stats {
+//     uint count[];
+//     uint min[];
+//     uint max[];
+//     uint sum_fixed[];
+// } stats;
 
+// layout(set = 0, binding = 3) buffer Count {
+//     uint count[];
+// } count_buf;
 
-uint part1by1(uint n) {
-    uint x = n & 0xFFFF;
-    x = (x | (x << 8)) & 0x00FF00FF;
-    x = (x | (x << 4)) & 0x0F0F0F0F;
-    x = (x | (x << 2)) & 0x33333333;
-    x = (x | (x << 1)) & 0x55555555;
-    return x;
+layout(set = 0, binding = 3) buffer Min {
+    uint min[];
+} min_buf;
+
+layout(set = 0, binding = 4) buffer Max {
+    uint max[];
+} max_buf;
+
+// layout(set = 0, binding = 5) buffer IndexCount {
+//     uint index_count;
+// } index_count_buf;
+
+// layout(set = 0, binding = 7) writeonly buffer ResultPoints {
+//     PointXYZ points[]; 
+// } result_pts;
+
+uint f2ord(float v) {
+    uint b = floatBitsToUint(v);
+    return ( (b & 0x80000000u) != 0u) ? ~b : (b ^ 0x80000000u);
 }
 
-uint morton2D(uint ix, uint iy) {
-    return part1by1(ix) | (part1by1(iy) << 1u);
+float ord2f(uint o) {
+    uint b = ( (o & 0x80000000u) != 0u) ? (o ^ 0x80000000u) : ~o;
+    return uintBitsToFloat(b);
 }
 
 void main() {
@@ -42,9 +83,26 @@ void main() {
         return;
     }
 
-    vec3 p = input_pts.points[idx].xyz;
-    vec2 grid_pos = (p.xy - params.min_xy) * params.inv_grid;
-    uint grid_id = morton2D(uint(floor(grid_pos.x)), uint(float(grid_pos.y)));
+    // vec3 p = input_pts.points[idx].xyz;
+    PointXYZPadded input_point = input_pts.points[idx];
+    vec3 p = vec3(input_point.x, input_point.y, input_point.z);
+    
+    vec2 normalized_pos = p.xy - params.min_xy;
+    
+    int grid_x = int(floor(normalized_pos.x * params.inv_grid + 1e-6));
+    int grid_y = int(floor(normalized_pos.y * params.inv_grid + 1e-6));
 
-    output_pts.points_with_grid[idx] = vec4(p, uintBitsToFloat(grid_id));
+    output_pts.points_with_grid[idx] = PointXYZGridXY(
+        p.x, p.y, p.z, grid_x, grid_y, 0.0, 0.0, 0.0
+    );
+
+    // Calculate statistics
+    uint cell = uint(grid_y) * uint(params.max_grid_x) + uint(grid_x);
+
+    float z = p.z;
+    // atomicAdd(count_buf.count[cell], 1u);
+    uint zord = f2ord(z);
+    atomicMin(min_buf.min[cell], zord);
+    atomicMax(max_buf.max[cell], zord);
+
 }

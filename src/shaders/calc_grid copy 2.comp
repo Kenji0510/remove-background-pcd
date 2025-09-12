@@ -1,0 +1,55 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct PointXYZPadded {
+    float x;
+    float y;
+    float z;
+    float padding;
+};
+
+struct PointXYZGridXY {
+    float x;
+    float y;
+    float z;
+    uint grid_x;
+    uint grid_y;
+    float pad0; // 16 bytes alignment * 2 = 32 bytes
+    float pad1;
+    float pad2;
+};
+
+layout(set = 0, binding = 0) readonly buffer InputPoints {
+    PointXYZPadded points[]; // Using vec4 for alignment
+} input_pts;
+
+layout(set = 0, binding = 1) uniform Parameters {
+    vec2 min_xy;
+    float inv_grid;
+    float max_grid_x;
+} params;
+
+layout(set = 0, binding = 2) writeonly buffer OutputPoints {
+    PointXYZGridXY points_with_grid[]; 
+} output_pts;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= input_pts.points.length()) {
+        return;
+    }
+
+    // vec3 p = input_pts.points[idx].xyz;
+    PointXYZPadded input_point = input_pts.points[idx];
+    vec3 p = vec3(input_point.x, input_point.y, input_point.z);
+    
+    vec2 normalized_pos = p.xy - params.min_xy;
+    
+    int grid_x = int(floor(normalized_pos.x * params.inv_grid + 1e-6));
+    int grid_y = int(floor(normalized_pos.y * params.inv_grid + 1e-6));
+
+    output_pts.points_with_grid[idx] = PointXYZGridXY(
+        p.x, p.y, p.z, grid_x, grid_y, 0.0, 0.0, 0.0
+    );
+}

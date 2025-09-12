@@ -1,14 +1,14 @@
 use std::{collections::HashMap};
 
-use pcd_vulkano::{extract_cluster::extract_cluster, operate_pcd::{load_pcd_xyz, load_pcd_xyz_rgb, save_pcd_xyz, PointXYZ}};
+use pcd_vulkano::{data_type::HeightStats, extract_cluster::extract_cluster, operate_pcd::{convert_pcd_for_vulkano, load_pcd_xyz, load_pcd_xyz_rgb, save_pcd_xyz, PointXYZ}};
 
-#[derive(Debug)]
-struct HeightStats {
-    max_z: f32,
-    min_z: f32,
-    mean_z: f32,
-    points: Vec<PointXYZ>,
-}
+// #[derive(Debug)]
+// struct HeightStats {
+//     pub max_z: f32,
+//     pub min_z: f32,
+//     pub mean_z: f32,
+//     pub points: Vec<PointXYZ>,
+// }
 
 #[derive(Debug, serde::Serialize)]
 struct HeightMapJSON {
@@ -47,6 +47,11 @@ fn create_height_maps(
     for p in points {
         let grid_x = ((p.x - min_x) / grid_size).floor() as i32;
         let grid_y = ((p.y - min_y) / grid_size).floor() as i32;
+
+        if grid_map.len() < 15 {
+            println!("Debug: grid_x = {}, grid_y = {}", 
+                grid_x, grid_y);
+        }
 
         grid_map.entry((grid_x, grid_y))
             .or_insert_with(Vec::new)
@@ -144,13 +149,47 @@ fn main() {
     };
     println!("Loaded {} points from {}", pcd.len(), pcd_path);
 
-    extract_cluster(pcd.clone());
+    let converted_points = convert_pcd_for_vulkano(&pcd);
+    println!("Converted points for Vulkano: {} points", converted_points.len());
+
+    let result =  match extract_cluster(converted_points.clone()) {
+        Ok(height_map) => {
+            println!("Height map size from extract_cluster: {}", height_map.len());
+            // for ((gx, gy), stats) in &height_map {
+            //     println!("Grid({}, {}): Height: {} ~ {}, Mean: {}, Points: {}",
+            //         gx, gy, stats.min_z, stats.max_z, stats.mean_z, stats.points.len());
+            // }
+            height_map
+        },
+        Err(e) => {
+            eprintln!("Failed to extract cluster: {}", e);
+            return;
+        }
+    };
+
+    let extracted_points_bygpgpu = extract_person_cluster(
+        &result,
+        &ExtractParameters {
+            min_z: 0.5,
+            max_z: 2.0,
+            threshold_01: 0.25,
+            threshold_02: 0.5,
+            epsilon: 0.05,
+        }
+    );
+    let output01_pcd_path = "data/output/extracted_person_cluster_bygpgpu.pcd";
+    match save_pcd_xyz(&extracted_points_bygpgpu, &output01_pcd_path) {
+        Ok(()) => println!("Successfully saved extracted points to {}", output01_pcd_path),
+        Err(e) => eprintln!("Failed to save extracted points: {}", e),
+    }
+    println!();
 
     let start = std::time::Instant::now();
 
     let grid_size = 0.5;
     let height_map: HashMap<(i32, i32), HeightStats> = create_height_maps(&pcd, grid_size);
 
+    println!("Height map size: {}", height_map.len());
     // for ((gx, gy), stats) in &height_map {
     //     println!("Grid({}, {}): Height: {} ~ {}, Mean: {}, Points: {}",
     //         gx, gy, stats.min_z, stats.max_z, stats.mean_z, stats.points.len());
