@@ -1,6 +1,8 @@
+use core::f32;
 use std::{collections::HashMap, hash::Hash};
 
 use pcd_vulkano::operate_pcd::{load_pcd_xyz, load_pcd_xyz_rgb, save_pcd_xyz, PointXYZ};
+use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 #[derive(Debug)]
 struct HeightStats {
@@ -32,40 +34,81 @@ fn create_height_maps(
     points: &[PointXYZ],
     grid_size: f32,
 ) -> HashMap<(i32, i32), HeightStats> {
-    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
-    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let (min_x, min_y, max_x, max_y) = points
+        .par_iter()
+        .map(|p| (p.x, p.y, p.x, p.y))
+        .reduce(
+            || (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+            |acc, val| {
+                (
+                    acc.0.min(val.0),
+                    acc.1.min(val.1),
+                    acc.2.max(val.2),
+                    acc.3.max(val.3),
+                )
+            },
+        );
+
+    let estimated_capasity = ((max_x - min_x) / grid_size) * ((max_y - min_y) / grid_size);
+    let mut grid_map: HashMap<(i32, i32), Vec<PointXYZ>> = HashMap::with_capacity(estimated_capasity as usize);
+
+    let inv_grid_size = 1.0 / grid_size;
 
     for p in points {
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
-
-    let mut grid_map: HashMap<(i32, i32), Vec<PointXYZ>> = HashMap::new();
-
-    for p in points {
-        let grid_x = ((p.x - min_x) / grid_size).floor() as i32;
-        let grid_y = ((p.y - min_y) / grid_size).floor() as i32;
+        let grid_x = ((p.x - min_x) * inv_grid_size).floor() as i32;
+        let grid_y = ((p.y - min_y) * inv_grid_size).floor() as i32;
 
         grid_map.entry((grid_x, grid_y))
             .or_insert_with(Vec::new)
             .push(p.clone());
     }
 
-    grid_map.into_iter()
-        .map(|(key, mut point_xyz)| {
-            point_xyz.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap());
+    grid_map.into_par_iter()
+        .map(|(key, mut points)| {
+            let len = points.len();
+            if len == 0 {
+                return (key, HeightStats {
+                    max_z: 0.0,
+                    min_z: 0.0,
+                    mean_z: 0.0,
+                    points,
+                });
+            }
 
-            let stats = HeightStats {
-                max_z: point_xyz.last().unwrap().z,
-                min_z: point_xyz.first().unwrap().z,
-                mean_z: point_xyz.iter().map(|p| p.z).sum::<f32>() / point_xyz.len() as f32,
-                points: point_xyz,
-            };
-            (key, stats)
+            let mut z_values: Vec<f32> = points.iter().map(|p| p.z).collect();
+
+            let (min_z, max_z) = z_values.iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |acc, &z| {
+                    (acc.0.min(z), acc.1.max(z))
+                });
+
+            let mean_z = kahan_sum(&z_values) / len as f32;
+
+            points.sort_unstable_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(std::cmp::Ordering::Equal));
+
+            (key, HeightStats {
+                max_z,
+                min_z,
+                mean_z,
+                points,
+            })
         })
         .collect()
+}
+
+#[inline]
+fn kahan_sum(values: &[f32]) -> f32 {
+    let mut sum = 0.0;
+    let mut c = 0.0;
+    
+    for &val in values {
+        let y = val - c;
+        let t = sum + y;
+        c = (t - sum) - y;
+        sum = t;
+    }
+    
+    sum
 }
 
 fn extract_person_cluster(
