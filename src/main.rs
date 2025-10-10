@@ -1,37 +1,37 @@
 use std::{collections::HashMap, hash::Hash};
 
-use pcd_vulkano::operate_pcd::{load_pcd_xyz, load_pcd_xyz_rgb, save_pcd_xyz, PointXYZ};
+use pcd_vulkano::{operate_pcd::{load_pcd_xyz, load_pcd_xyz_nxnynz, load_pcd_xyz_rgb, save_pcd_xyz, PointXYZ}, remove_noise::remove_noise, types::{ExtractParameters, HeightMapJSON, HeightStat, HeightStats, RemoveCondition}};
 
-#[derive(Debug)]
-struct HeightStats {
-    max_z: f32,
-    min_z: f32,
-    mean_z: f32,
-    points: Vec<PointXYZ>,
-}
+// #[derive(Debug)]
+// struct HeightStats {
+//     max_z: f32,
+//     min_z: f32,
+//     mean_z: f32,
+//     points: Vec<PointXYZ>,
+// }
 
-#[derive(Debug, serde::Serialize)]
-struct HeightMapJSON {
-    grid_x: i32,
-    grid_y: i32,
-    max_z: f32,
-    min_z: f32,
-    mean_z: f32,
-    points_num: usize,
-}
+// #[derive(Debug, serde::Serialize)]
+// struct HeightMapJSON {
+//     grid_x: i32,
+//     grid_y: i32,
+//     max_z: f32,
+//     min_z: f32,
+//     mean_z: f32,
+//     points_num: usize,
+// }
 
-struct ExtractParameters {
-    min_z: f32,
-    max_z: f32,
-    threshold_01: f32,
-    threshold_02: f32,
-    epsilon: f32,
-}
+// struct ExtractParameters {
+//     min_z: f32,
+//     max_z: f32,
+//     threshold_01: f32,
+//     threshold_02: f32,
+//     epsilon: f32,
+// }
 
 fn create_height_maps(
     points: &[PointXYZ],
     grid_size: f32,
-) -> HashMap<(i32, i32), HeightStats> {
+) -> HashMap<(i32, i32), HeightStat> {
     let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
     let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
 
@@ -57,7 +57,7 @@ fn create_height_maps(
         .map(|(key, mut point_xyz)| {
             point_xyz.sort_by(|a, b| a.z.partial_cmp(&b.z).unwrap());
 
-            let stats = HeightStats {
+            let stats = HeightStat {
                 max_z: point_xyz.last().unwrap().z,
                 min_z: point_xyz.first().unwrap().z,
                 mean_z: point_xyz.iter().map(|p| p.z).sum::<f32>() / point_xyz.len() as f32,
@@ -69,7 +69,7 @@ fn create_height_maps(
 }
 
 fn extract_person_cluster(
-    height_map: &HashMap<(i32, i32), HeightStats>,
+    height_map: &HashMap<(i32, i32), HeightStat>,
     extract_cond: &ExtractParameters
 ) -> Vec<PointXYZ>
 {
@@ -107,7 +107,7 @@ fn extract_person_cluster(
 }
 
 fn save_height_map_to_json(
-    height_map: &HashMap<(i32, i32), HeightStats>,
+    height_map: &HashMap<(i32, i32), HeightStat>,
     save_path: &str
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut json_outputs = Vec::new();
@@ -131,9 +131,26 @@ fn save_height_map_to_json(
     Ok(())
 }
 
+fn extract_min_max_z(height_map: &HashMap<(i32, i32), HeightStat>) -> (f32, f32) {
+    let mut global_min_z = f32::INFINITY;
+    let mut global_max_z = f32::NEG_INFINITY;
+
+    for (_, stats) in height_map {
+        if stats.min_z < global_min_z {
+            global_min_z = stats.min_z;
+        }
+        if stats.max_z > global_max_z {
+            global_max_z = stats.max_z;
+        }
+    }
+
+    (global_min_z, global_max_z)
+}
+
 
 fn main() {
-    let pcd_path = "data/input/xyz_only_Laser_map_5.pcd";
+    let pcd_path = "data/input/cloud_registered_0_xyz.pcd";
+    // let pcd = match load_pcd_xyz_nxnynz(pcd_path) {
     let pcd = match load_pcd_xyz(pcd_path) {
     // let pcd = match load_pcd_xyz_rgb(pcd_path) {
         Ok(points) => points,
@@ -147,33 +164,51 @@ fn main() {
     let start = std::time::Instant::now();
 
     let grid_size = 0.5;
-    let height_map: HashMap<(i32, i32), HeightStats> = create_height_maps(&pcd, grid_size);
+    let height_map: HashMap<(i32, i32), HeightStat> = create_height_maps(&pcd, grid_size);
 
     // for ((gx, gy), stats) in &height_map {
     //     println!("Grid({}, {}): Height: {} ~ {}, Mean: {}, Points: {}",
     //         gx, gy, stats.min_z, stats.max_z, stats.mean_z, stats.points.len());
     // }
 
-    let extracted_points = extract_person_cluster(
-        &height_map,
-        &ExtractParameters {
-            min_z: 0.5,
-            max_z: 2.0,
-            threshold_01: 0.25,
-            threshold_02: 0.5,
-            epsilon: 0.05,
-        }
-    );
+    let (min_z, max_z) = extract_min_max_z(&height_map);
+    println!("Overall Height: {} ~ {}", min_z, max_z);
+
+    let height_grids = HeightStats {
+        min_z,
+        max_z,
+        height_stats: height_map,
+    };
+
+    // If you want to strict remove noise condition, set higher value (e.g., 0.7~0.9)
+    let remove_cond = RemoveCondition {
+        lower_z_density_threshold: 0.45,  
+        upper_z_density_threshold: 0.6,  // Previously 0.2
+    };
+
+    let removed_noise_points = remove_noise(&height_grids, remove_cond.clone());
+
+    // let extracted_points = extract_person_cluster(
+    //     &height_map,
+    //     &ExtractParameters {
+    //         min_z: 0.5,
+    //         max_z: 2.0,
+    //         threshold_01: 0.25,
+    //         threshold_02: 0.5,
+    //         epsilon: 0.05,
+    //     }
+    // );
 
     let duration = start.elapsed();
     println!("Height map creation and extraction took: {:?}", duration);
-    println!("Extracted points count: {}", extracted_points.len());
-    let output_pcd_path = "data/output/extracted_person_cluster.pcd";
-    match save_pcd_xyz(&extracted_points, &output_pcd_path) {
+    println!("Extracted points count: {}", removed_noise_points.len());
+    println!("Remove condition: {:?}", remove_cond);
+    let output_pcd_path = "data/output/removed-ceiling-output-003.pcd";
+    match save_pcd_xyz(&removed_noise_points, &output_pcd_path) {
         Ok(()) => println!("Successfully saved extracted points to {}", output_pcd_path),
         Err(e) => eprintln!("Failed to save extracted points: {}", e),
     }
 
-    let output_file_path = format!("data/output/height_map-{}.json", &grid_size.to_string().replace('.', "_"));
-    save_height_map_to_json(&height_map, &output_file_path).unwrap();
+    // let output_file_path = format!("data/output/height_map-{}.json", &grid_size.to_string().replace('.', "_"));
+    // save_height_map_to_json(&height_map, &output_file_path).unwrap();
 }
