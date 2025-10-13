@@ -149,7 +149,7 @@ fn extract_min_max_z(height_map: &HashMap<(i32, i32), HeightStat>) -> (f32, f32)
 
 
 fn main() {
-    let pcd_path = "data/input/cloud_registered_0_xyz.pcd";
+    let pcd_path = "data/input/clipped-cloud_registered_0_xyz.pcd";
     // let pcd = match load_pcd_xyz_nxnynz(pcd_path) {
     let pcd = match load_pcd_xyz(pcd_path) {
     // let pcd = match load_pcd_xyz_rgb(pcd_path) {
@@ -161,15 +161,10 @@ fn main() {
     };
     println!("Loaded {} points from {}", pcd.len(), pcd_path);
 
-    let start = std::time::Instant::now();
+    // let start = std::time::Instant::now();
 
-    let grid_size = 0.5;
-    let height_map: HashMap<(i32, i32), HeightStat> = create_height_maps(&pcd, grid_size);
-
-    // for ((gx, gy), stats) in &height_map {
-    //     println!("Grid({}, {}): Height: {} ~ {}, Mean: {}, Points: {}",
-    //         gx, gy, stats.min_z, stats.max_z, stats.mean_z, stats.points.len());
-    // }
+    let grid_size = 0.1;
+    let mut height_map: HashMap<(i32, i32), HeightStat> = create_height_maps(&pcd, grid_size);
 
     let (min_z, max_z) = extract_min_max_z(&height_map);
     println!("Overall Height: {} ~ {}", min_z, max_z);
@@ -188,27 +183,57 @@ fn main() {
 
     let removed_noise_points = remove_noise(&height_grids, remove_cond.clone());
 
-    // let extracted_points = extract_person_cluster(
-    //     &height_map,
-    //     &ExtractParameters {
-    //         min_z: 0.5,
-    //         max_z: 2.0,
-    //         threshold_01: 0.25,
-    //         threshold_02: 0.5,
-    //         epsilon: 0.05,
-    //     }
-    // );
+    height_map = create_height_maps(&removed_noise_points, grid_size);
 
-    let duration = start.elapsed();
-    println!("Height map creation and extraction took: {:?}", duration);
+    let output_file_path = format!("data/output/height_map-{}.json", &grid_size.to_string().replace('.', "_"));
+    match save_height_map_to_json(&height_map, &output_file_path) {
+        Ok(()) => println!("Successfully saved height map to {}", output_file_path),
+        Err(e) => eprintln!("Failed to save height map: {}", e),
+    }
+
     println!("Extracted points count: {}", removed_noise_points.len());
     println!("Remove condition: {:?}", remove_cond);
-    let output_pcd_path = "data/output/removed-ceiling-output-003.pcd";
+    let output_pcd_path = "data/output/removed-ceiling-clipped-cloud_registered_0_xyz.pcd";
     match save_pcd_xyz(&removed_noise_points, &output_pcd_path) {
         Ok(()) => println!("Successfully saved extracted points to {}", output_pcd_path),
         Err(e) => eprintln!("Failed to save extracted points: {}", e),
     }
 
-    // let output_file_path = format!("data/output/height_map-{}.json", &grid_size.to_string().replace('.', "_"));
-    // save_height_map_to_json(&height_map, &output_file_path).unwrap();
+    // let (min_z, max_z) = extract_min_max_z(&height_map);
+    // println!("Overall Height: {} ~ {}", min_z, max_z);
+
+    // let height_grids = HeightStats {
+    //     min_z,
+    //     max_z,
+    //     height_stats: height_map,
+    // };
+
+    // // If you want to strict remove noise condition, set higher value (e.g., 0.7~0.9)
+    // let remove_cond = RemoveCondition {
+    //     lower_z_density_threshold: 0.45,  
+    //     upper_z_density_threshold: 0.6,  // Previously 0.2
+    // };
+
+    // let removed_noise_points = remove_noise(&height_grids, remove_cond.clone());
+
+    // // let extracted_points = extract_person_cluster(
+    // //     &height_map,
+    // //     &ExtractParameters {
+    // //         min_z: 0.5,
+    // //         max_z: 2.0,
+    // //         threshold_01: 0.25,
+    // //         threshold_02: 0.5,
+    // //         epsilon: 0.05,
+    // //     }
+    // // );
+
+    // let duration = start.elapsed();
+    // println!("Height map creation and extraction took: {:?}", duration);
+    // println!("Extracted points count: {}", removed_noise_points.len());
+    // println!("Remove condition: {:?}", remove_cond);
+    // let output_pcd_path = "data/output/removed-ceiling-output-003.pcd";
+    // match save_pcd_xyz(&removed_noise_points, &output_pcd_path) {
+    //     Ok(()) => println!("Successfully saved extracted points to {}", output_pcd_path),
+    //     Err(e) => eprintln!("Failed to save extracted points: {}", e),
+    // }
 }
